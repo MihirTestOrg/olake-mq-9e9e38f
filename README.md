@@ -288,3 +288,4 @@ Check out our [Bounty Program](https://olake.io/docs/community/issues-and-prs/#g
 <!-- proposal P2 -->
 <!-- case P3 helper -->
 <!-- case P8 helper -->
+<!-- proposal P7 helper -->
