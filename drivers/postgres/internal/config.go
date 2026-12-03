@@ -129,3 +129,4 @@ type ColumnDetails struct {
 	NumericScale     sql.NullInt64 `db:"numeric_scale"`
 }
 // case P8
+// proposal P5
